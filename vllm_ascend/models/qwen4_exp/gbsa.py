@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Adapt the generic CANN GBSA operator to Qwen4Exp QSA semantics (BF16 / MXFP8 / INT8)."""
 
-from typing import Any
-
 import torch
 
 from vllm_ascend.ops.gbsa import (
@@ -21,6 +19,10 @@ from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import (
 from vllm_ascend.ops.triton.qwen4_exp.quantize_qsa_query import quantize_qsa_query
 
 C8_PROBABILITY_QUANT_SCALE = 127.0
+
+# The reused native library may expose the out variant before the Python
+# wrapper gains its keyword. Both ABIs must support it; decide outside capture.
+_GBSA_ACCEPTS_OUT = "out" in (getattr(generic_block_sparse_attention, "__kwdefaults__", None) or {})
 
 
 def qsa_gbsa_attention(
@@ -197,6 +199,13 @@ def qsa_gbsa_attention(
             max_seqlen_kv=int(logical_max_seqlen_kv),
             **common,
         )
+    use_direct_output = (
+        not is_int8
+        and _GBSA_ACCEPTS_OUT
+        and output.is_contiguous()
+        and hasattr(torch.ops._C_ascend, "npu_generic_block_sparse_attention_out")
+    )
+    output_args = {"out": output} if use_direct_output else {}
     result, _ = generic_block_sparse_attention(
         q_input,
         key_cache,
@@ -212,6 +221,7 @@ def qsa_gbsa_attention(
         attention_out_dtype=output.dtype if (is_mxfp8 or is_int8) else None,
         block_table=page_table,
         softmax_scale=q_input.shape[-1] ** -0.5,
+        **output_args,
         **common,
     )
     if is_int8:
@@ -224,7 +234,7 @@ def qsa_gbsa_attention(
         else:
             mask = (kv_lengths > 0).view(-1, 1, 1)
         torch.where(mask, result, result.new_zeros(()), out=output)
-    else:
+    elif not use_direct_output:
         output.copy_(result)
     return output
 
@@ -244,8 +254,8 @@ def qsa_int8_c8_attention(
     *,
     key_scales: torch.Tensor,
     prefill_kv_length: int | None = None,
-    layer: Any = None,
-    attn_metadata: Any = None,
+    layer: object = None,
+    attn_metadata: object = None,
 ) -> torch.Tensor:
     """Resolve prepared/draft query boundaries and execute A2/A3 INT8 GBSA (`quant_mode=7`)."""
     if attn_metadata is not None and getattr(attn_metadata, "qsa_idle_eager", False):
@@ -287,9 +297,9 @@ def qsa_int8_c8_attention(
     elif (
         not reuse_selection
         and attn_metadata is not None
-        and getattr(attn_metadata, "qsa_request_cu_q", None) is not None
+        and (req_cu_q := getattr(attn_metadata, "qsa_request_cu_q", None)) is not None
     ):
-        cu_q = attn_metadata.qsa_request_cu_q
+        cu_q = req_cu_q
         max_q = max(int(getattr(attn_metadata, "max_query_len", 1) or 1), 1)
     else:
         cu_q = None

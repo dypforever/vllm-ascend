@@ -402,7 +402,11 @@ class Qwen4ExpPreparedInputAdapter:
                 prepared_this_step=prepared_this_step,
             )
             return
-        rows = metadata.num_actual_tokens
+        fp8_quantized = indexer_format is QSAIndexerFormat.FP8_E4M3
+        field = "qsa_quant_lightning_v2_metadata" if fp8_quantized else "qsa_lightning_v2_metadata"
+        # QSA forward slices query rows to this existing metadata field.
+        # Keep padded request capacity and use the same device boundaries as LI.
+        rows = int(getattr(metadata, "qsa_num_live_tokens", metadata.num_actual_tokens))
         requests = metadata.seq_lens.shape[0]
         lengths = metadata.seq_lens[:requests]
         query_start_loc = metadata.query_start_loc[: requests + 1]
@@ -410,15 +414,14 @@ class Qwen4ExpPreparedInputAdapter:
         block_topk = int(layer.indexer.token_topk // layer.indexer.compress_ratio)
         if int(layer.indexer.compress_ratio) != GBSA_COMPRESS_RATIO:
             raise ValueError("QSA prepared metadata requires compression ratio 4")
-        fp8_quantized = indexer_format is QSAIndexerFormat.FP8_E4M3
-        field = "qsa_quant_lightning_v2_metadata" if fp8_quantized else "qsa_lightning_v2_metadata"
+        graph_rows = int(metadata.num_actual_tokens) if full_graph else rows
         signature = (
             field,
             int(layer.indexer.index_n_heads),
             head_dim,
             block_topk,
             requests,
-            rows,
+            graph_rows,
             _tensor_storage_signature(lengths),
             _tensor_storage_signature(query_start_loc),
         )
@@ -426,12 +429,19 @@ class Qwen4ExpPreparedInputAdapter:
         if prepared is not None:
             setattr(metadata, field, prepared)
             return
-        import cann_ops_transformer  # noqa: F401
-
-        compressed_lengths = lengths.floor_divide(GBSA_COMPRESS_RATIO)
-        residual_lengths = lengths.remainder(GBSA_COMPRESS_RATIO)
+        compressed_lengths = getattr(metadata, "qsa_compressed_lengths", None)
+        residual_lengths = getattr(metadata, "qsa_residual_lengths", None)
+        cu_seqlens_q = getattr(metadata, "qsa_cu_seqlens_q", None)
+        if compressed_lengths is None or residual_lengths is None or cu_seqlens_q is None:
+            compressed_lengths = lengths.floor_divide(GBSA_COMPRESS_RATIO)
+            residual_lengths = lengths.remainder(GBSA_COMPRESS_RATIO)
+            cu_seqlens_q = query_start_loc.clamp_max(rows)
+        else:
+            compressed_lengths = compressed_lengths[:requests]
+            residual_lengths = residual_lengths[:requests]
+            cu_seqlens_q = cu_seqlens_q[: requests + 1]
         common: dict[str, Any] = dict(
-            cu_seqlens_q=query_start_loc.clamp_max(rows),
+            cu_seqlens_q=cu_seqlens_q,
             seqused_k=compressed_lengths,
             cmp_residual_k=residual_lengths,
             layout_q="TND",
@@ -439,6 +449,8 @@ class Qwen4ExpPreparedInputAdapter:
             mask_mode=3,
             cmp_ratio=GBSA_COMPRESS_RATIO,
         )
+        import cann_ops_transformer  # noqa: F401
+
         ops = torch.ops.cann_ops_transformer
         metadata_op = ops.quant_lightning_indexer_metadata if fp8_quantized else ops.lightning_indexer_metadata
         if fp8_quantized:
