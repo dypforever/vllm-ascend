@@ -113,39 +113,44 @@ def test_prepare_qli_metadata_inputs():
 @torch.inference_mode()
 def test_store_indexer_rows_across_pages():
     init_device_properties_triton()
-    cache = torch.zeros(2, 32, 1, 132, dtype=torch.int8)
-    rows = torch.randn(4, 1, 128, dtype=torch.bfloat16)
-    slots = torch.tensor([-1, 31, 32, 64])
-    actual = cache.npu()
-    store_qsa_c8_rows(actual, slots.npu(), rows.npu())
-    codes, scales = qsa_int8_c8_indexer_cache_views(cache)
-    expected_codes, expected_scales = quantize_qsa_rows(rows[1:3].npu())
+    expected = torch.full((2, 32, 1, 132), -7, dtype=torch.int8)
+    rows = torch.randn(4, 1, 128, dtype=torch.bfloat16, device="npu")
+    codes, scales = qsa_int8_c8_indexer_cache_views(expected)
+    expected_codes, expected_scales = quantize_qsa_rows(rows[1:3])
     codes[0, 31], codes[1, 0] = expected_codes.cpu().unbind()
     scales[0, 31], scales[1, 0] = expected_scales.half().cpu().unbind()
-    torch.testing.assert_close(actual.cpu(), cache, rtol=0, atol=0)
+    slot_backing = torch.tensor([-1, 5, 31, 9, 32, 14, 64, 20], device="npu")
+    for strided in (False, True):
+        slots = slot_backing[::2] if strided else slot_backing[::2].contiguous()
+        assert slots.stride() == ((2,) if strided else (1,))
+        actual = torch.full((2, 32, 1, 132), -7, dtype=torch.int8, device="npu")
+        store_qsa_c8_rows(actual, slots, rows)
+        torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
 
 
 @torch.inference_mode()
 def test_store_kv_rows_across_pages():
     init_device_properties_triton()
-    keys = torch.randn(4, 2, 128, dtype=torch.bfloat16)
+    keys = torch.randn(4, 2, 128, dtype=torch.bfloat16, device="npu")
     values = torch.randn_like(keys)
-    v_scale = torch.linspace(0.01, 0.04, 256).view(2, 128)
-    slots = torch.tensor([-1, 127, 128, 256])
-    cache = torch.zeros(2, 2, 128, 2, 128, dtype=torch.int8)
-    scales = torch.zeros(2, 2, 128)
-    actual, actual_scales = cache.npu(), scales.npu()
-    store_qsa_c8_kv_rows(
-        actual[:, 0], actual[:, 1], actual_scales, slots.npu(), keys.npu(), values.npu(), v_scale.npu()
-    )
-    k_codes, k_scales = quantize_qsa_rows(keys[1:3].npu())
-    v_codes = quantize_qsa_values(values[1:3].npu(), v_scale.npu())
+    v_scale = torch.linspace(0.01, 0.04, 256, device="npu").view(2, 128)
+    expected = torch.full((2, 2, 128, 2, 128), -7, dtype=torch.int8)
+    expected_scales = torch.full((2, 2, 128), -3.5)
+    k_codes, k_scales = quantize_qsa_rows(keys[1:3])
+    v_codes = quantize_qsa_values(values[1:3], v_scale)
     for row, (page, offset) in enumerate(((0, 127), (1, 0))):
-        cache[page, 0, offset] = k_codes[row].cpu()
-        cache[page, 1, offset] = v_codes[row].cpu()
-        scales[page, :, offset] = k_scales[row].cpu()
-    torch.testing.assert_close(actual.cpu(), cache, rtol=0, atol=0)
-    torch.testing.assert_close(actual_scales.cpu(), scales, rtol=0, atol=0)
+        expected[page, 0, offset] = k_codes[row].cpu()
+        expected[page, 1, offset] = v_codes[row].cpu()
+        expected_scales[page, :, offset] = k_scales[row].cpu()
+    slot_backing = torch.tensor([-1, 5, 127, 9, 128, 14, 256, 20], device="npu")
+    for strided in (False, True):
+        slots = slot_backing[::2] if strided else slot_backing[::2].contiguous()
+        assert slots.stride() == ((2,) if strided else (1,))
+        actual = torch.full((2, 2, 128, 2, 128), -7, dtype=torch.int8, device="npu")
+        actual_scales = torch.full((2, 2, 128), -3.5, device="npu")
+        store_qsa_c8_kv_rows(actual[:, 0], actual[:, 1], actual_scales, slots, keys, values, v_scale)
+        torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+        torch.testing.assert_close(actual_scales.cpu(), expected_scales, rtol=0, atol=0)
 
 
 @torch.inference_mode()
@@ -165,11 +170,11 @@ def test_qwen4_exp_c8_end_to_end():
     torch.testing.assert_close(kc[0, 0].cpu(), quantize_qsa_rows(k_in[:1])[0][0].cpu(), rtol=0, atol=0)
     torch.testing.assert_close(vc[0, 0].cpu(), quantize_qsa_values(v_in[:1], v_scale)[0].cpu(), rtol=0, atol=0)
 
-    fused, unfused = (
-        torch.zeros((1, 32, 1, 132), dtype=torch.int8, device="npu"),
-        torch.zeros((1, 32, 1, 132), dtype=torch.int8, device="npu"),
-    )
+    sentinel = torch.full((1, 32, 1, 132), -7, dtype=torch.int8, device="npu")
+    fused, unfused, contig_ref = sentinel.clone(), sentinel.clone(), sentinel.clone()
     raw_k = torch.randn(1, 1, 128, dtype=torch.bfloat16, device="npu").repeat(4, 1, 1)
+    strided_slots = torch.tensor([-1, 5, -1, 9, -1, 14, 19, 25], dtype=torch.int64, device="npu")[::2]
+    assert strided_slots.stride() == (2,)
     cargs = (
         raw_k,
         torch.zeros((4, 1, 3), dtype=torch.int64, device="npu"),
@@ -178,23 +183,40 @@ def test_qwen4_exp_c8_end_to_end():
         torch.zeros(4, dtype=torch.int32, device="npu"),
         torch.tensor([0, 4], dtype=torch.int32, device="npu"),
         torch.arange(4, dtype=torch.int32, device="npu"),
-        torch.tensor([-1, -1, -1, 0], dtype=torch.int64, device="npu"),
+        strided_slots,
         4,
         torch.zeros((1, 768, 1, 3), dtype=torch.int64, device="npu"),
     )
     pooled = qsa_compress_groups_with_ratio(*cargs)[0].float()  # type: ignore[index]
     store_qsa_c8_rows(
-        unfused, cargs[7], (pooled * torch.rsqrt(pooled.pow(2).mean(-1, keepdim=True) + 1e-6) * 2.0).bfloat16()
+        unfused, strided_slots, (pooled * torch.rsqrt(pooled.pow(2).mean(-1, keepdim=True) + 1e-6) * 2.0).bfloat16()
     )
     rotary = torch.cat((torch.ones(8, 32), torch.zeros(8, 32)), dim=-1).to(dtype=torch.bfloat16, device="npu")
+    norm_weight = torch.ones(128, dtype=torch.bfloat16, device="npu")
     qsa_compress_groups_with_ratio(
         *cargs,
-        norm_weight=torch.ones(128, dtype=torch.bfloat16, device="npu"),
+        norm_weight=norm_weight,
         rotary_cache=rotary,
         compressed_cache=fused,
         norm_eps=1e-6,
     )
+    qsa_compress_groups_with_ratio(
+        *cargs[:7],
+        strided_slots.contiguous(),
+        *cargs[8:],
+        norm_weight=norm_weight,
+        rotary_cache=rotary,
+        compressed_cache=contig_ref,
+        norm_eps=1e-6,
+    )
     torch.testing.assert_close(fused.cpu(), unfused.cpu(), rtol=0, atol=0)
+    torch.testing.assert_close(fused.cpu(), contig_ref.cpu(), rtol=0, atol=0)
+    fused_codes, fused_scales = qsa_int8_c8_indexer_cache_views(fused)
+    orig_codes, orig_scales = qsa_int8_c8_indexer_cache_views(sentinel)
+    assert torch.equal(fused_codes[0, :19], orig_codes[0, :19])
+    assert torch.equal(fused_codes[0, 20:], orig_codes[0, 20:])
+    assert torch.equal(fused_scales[0, :19], orig_scales[0, :19])
+    assert torch.equal(fused_scales[0, 20:], orig_scales[0, 20:])
 
     # 2. 4-head QLI query prep & top-k selection
     qli_q = torch.randn(rows, 128, 4, dtype=torch.bfloat16, device="npu").transpose(1, 2)

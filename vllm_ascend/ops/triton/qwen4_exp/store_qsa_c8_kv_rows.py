@@ -16,6 +16,7 @@ _INT8_VALUE_MIN = -128.0
 
 @triton.jit(
     do_not_specialize=(
+        "slot_stride",
         "k_row_stride",
         "k_head_stride",
         "v_row_stride",
@@ -41,6 +42,7 @@ def _store_c8_kv_rows(
     value_codes,
     key_scales,
     v_scale,
+    slot_stride,
     k_row_stride,
     k_head_stride,
     k_dim_stride,
@@ -75,7 +77,7 @@ def _store_c8_kv_rows(
     for idx in range(tl.program_id(0), total, tl.num_programs(0)):
         head = idx % HEADS
         row = idx // HEADS
-        slot = tl.load(slots + row).to(tl.int64)
+        slot = tl.load(slots + row.to(tl.int64) * slot_stride).to(tl.int64)
         if (slot >= 0) & (slot < capacity):
             page = slot // PAGE
             token = slot % PAGE
@@ -147,6 +149,7 @@ def store_qsa_c8_kv_rows(
         value_cache,
         scales_view,
         v_scale,
+        slots.stride(0),
         *keys.stride(),
         *values.stride(),
         *key_cache.stride()[:3],

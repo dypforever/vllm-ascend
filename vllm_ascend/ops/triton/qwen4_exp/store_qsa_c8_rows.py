@@ -14,6 +14,7 @@ from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num
 
 @triton.jit(
     do_not_specialize=(
+        "slot_stride",
         "row_stride",
         "code_page_stride",
         "code_token_stride",
@@ -28,6 +29,7 @@ def _store_c8_rows(
     slots,
     codes,
     scales,
+    slot_stride,
     row_stride,
     dim_stride,
     code_page_stride,
@@ -45,7 +47,7 @@ def _store_c8_rows(
 ):
     dim = tl.arange(0, BLOCK)
     for row in range(tl.program_id(0), num_rows, tl.num_programs(0)):
-        slot = tl.load(slots + row).to(tl.int64)
+        slot = tl.load(slots + tl.cast(row, tl.int64) * slot_stride).to(tl.int64)
         if (slot >= 0) & (slot < capacity):
             page = slot // PAGE
             token = slot % PAGE
@@ -89,6 +91,7 @@ def store_qsa_c8_rows(
         slots,
         codes,
         scales,
+        slots.stride(0),
         rows.stride(0),
         rows.stride(2),
         codes.stride(0),

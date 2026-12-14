@@ -42,7 +42,7 @@ per-token TND QLI fallback.
 | --- | --- | --- | --- |
 | `key_cache`, `value_cache` | In-place output | INT8 `[P, 128, H, D]` or `[P, H, 128, D]` | Strided 128-token NHD or HND K/V views |
 | `key_scales` | In-place output | FP32 `[P, H, 128, 1]` (or `[P, H, 128]`) | Head-major dynamic K scales |
-| `slots` | Input | Integer `[S]` | Physical token slots; slots outside `[0, 128 * P)` are skipped |
+| `slots` | Input | Integer `[S]` (contiguous or strided) | Physical token slots; slots outside `[0, 128 * P)` are skipped |
 | `keys`, `values` | Input | BF16 `[N, H, D]` each | Normalized/rotated K and projected V |
 | `v_scale` | Input | FP32 `[H, D]` | Static per-channel V scale |
 

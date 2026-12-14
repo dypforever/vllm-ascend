@@ -130,7 +130,7 @@ def _store_qsa_rows_kernel(
         tl.store(cache_ptr + base_cache + h * stride_cache_head, values, mask=mask)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=("stride_compressed_slots",))
 def _compress_qsa_groups_kernel(
     raw_keys_ptr,
     raw_positions_ptr,
@@ -154,6 +154,7 @@ def _compress_qsa_groups_kernel(
     stride_rope_token,
     stride_rope_dim,
     stride_compressor_state_table_req,
+    stride_compressed_slots,
     stride_pooled_row,
     stride_pooled_dim,
     stride_positions_row,
@@ -192,7 +193,7 @@ def _compress_qsa_groups_kernel(
     dims = tl.arange(0, BLOCK_D)
     request = tl.load(token_to_req_ptr + row)
     end_position = tl.load(logical_positions_ptr + row)
-    compressed_slot = tl.load(compressed_slots_ptr + row)
+    compressed_slot = tl.load(compressed_slots_ptr + row.to(tl.int64) * stride_compressed_slots)
     valid_request = (request >= 0) & (request < num_requests)
     safe_request = tl.minimum(tl.maximum(request, 0), num_requests - 1)
     query_row_start = tl.load(query_start_loc_ptr + safe_request, mask=valid_request, other=0)
@@ -612,6 +613,7 @@ def qsa_compress_groups_with_ratio(
         rope_cache.stride(1),
         rope_cache.stride(3),
         compressor_state_block_table.stride(0),
+        compressed_slots.stride(0),
         pooled.stride(0),
         pooled.stride(2),
         first_positions.stride(0),
