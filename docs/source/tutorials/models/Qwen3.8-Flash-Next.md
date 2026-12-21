@@ -699,6 +699,7 @@ For 950DT products, basic PD, the image-and-text 10k case, and the long-context 
         --generation-config auto \
         --trust-remote-code \
         --quantization ascend \
+        --kv-cache-dtype auto \
         --tensor-parallel-size 2 \
         --pipeline-parallel-size 4 \
         --prefill-context-parallel-size 1 \
@@ -744,6 +745,7 @@ For 950DT products, basic PD, the image-and-text 10k case, and the long-context 
         --generation-config auto \
         --trust-remote-code \
         --quantization ascend \
+        --kv-cache-dtype auto \
         --tensor-parallel-size 2 \
         --pipeline-parallel-size 1 \
         --data-parallel-size 4 \
@@ -2684,6 +2686,7 @@ For MemCache pooling on A3, follow the A3 tab below to start the standalone prov
         --generation-config auto \
         --trust-remote-code \
         --quantization ascend \
+        --kv-cache-dtype auto \
         --tensor-parallel-size 2 \
         --pipeline-parallel-size 4 \
         --prefill-context-parallel-size 1 \
@@ -2754,6 +2757,7 @@ For MemCache pooling on A3, follow the A3 tab below to start the standalone prov
         --generation-config auto \
         --trust-remote-code \
         --quantization ascend \
+        --kv-cache-dtype auto \
         --tensor-parallel-size 2 \
         --pipeline-parallel-size 1 \
         --data-parallel-size 4 \
