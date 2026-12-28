@@ -12,6 +12,7 @@ from typing import Any
 import torch
 
 from vllm_ascend.ops.gbsa import GBSAQuantMode
+from vllm_ascend.ops.triton.qwen4_exp.broadcast_union_inputs import broadcast_union_inputs
 from vllm_ascend.ops.triton.qwen4_exp.qsa_layout import MXFP8_HEAD_DIM
 from vllm_ascend.ops.triton.qwen4_exp.quantize_qsa_query import quantize_qsa_query
 
@@ -34,6 +35,19 @@ class UnionScales:
     p: torch.Tensor | None = None  # INT8 uses a static probability scale.
 
     is_c4: bool = False
+    prequantized_c8_query: tuple[torch.Tensor, torch.Tensor] | None = None
+
+    def for_rows(self, rows: slice) -> "UnionScales":
+        if self.prequantized_c8_query is None:
+            return self
+        pq_codes, pq_scales = self.prequantized_c8_query
+        return UnionScales(
+            k=self.k,
+            v=self.v,
+            p=self.p,
+            is_c4=self.is_c4,
+            prequantized_c8_query=(pq_codes[rows], pq_scales[rows]),
+        )
 
     @property
     def mode(self) -> GBSAQuantMode:
@@ -45,6 +59,18 @@ class UnionScales:
         if query.dtype not in (torch.float16, torch.bfloat16):
             raise ValueError("Quantized Union GBSA requires FP16/BF16 query")
         if self.p is not None:
+            if self.prequantized_c8_query is not None:
+                pq_codes, pq_scales = self.prequantized_c8_query
+                if (
+                    pq_codes.shape != query.shape
+                    or pq_scales.shape != query.shape[:2]
+                    or pq_codes.dtype != torch.int8
+                    or pq_scales.dtype != torch.float32
+                ):
+                    raise ValueError(
+                        "QSA INT8 Union GBSA prequantized query must match [rows,heads,dim] INT8 + [rows,heads] FP32"
+                    )
+                return pq_codes, pq_scales
             return quantize_qsa_query(query)
         if self.is_c4 and query.dtype != torch.bfloat16:
             from vllm_ascend.ops.triton.qwen4_exp.mxfp4 import quantize_qsa_mxfp4
@@ -126,6 +152,7 @@ def _run_union_gbsa(
     max_query_length: int,
     prepared_metadata=None,
     scales: UnionScales | None = None,
+    allow_separate_result: bool = False,
 ) -> torch.Tensor:
     """Use the same native attention contract for single and packed requests."""
     kv_heads, layout_kv = resolve_qsa_kv_layout(key_cache)
@@ -135,7 +162,7 @@ def _run_union_gbsa(
         raise ValueError(f"Union GBSA requires evenly sized groups of 1 to {max_group} Q heads per KV head")
     if kv_heads > 1:
         # The QSA indexer selects the same blocks for all KV heads.
-        union_inputs = tuple(t.expand(kv_heads, *t.shape[1:]).contiguous() for t in union_inputs)
+        union_inputs = broadcast_union_inputs(union_inputs, kv_heads)
     union_idx, union_count, exact = union_inputs
     common = _build_union_gbsa_kwargs(cu_q, seq_lens, layout_kv)
     shape = [UNION_SIZE, BLOCK_Y]
@@ -197,6 +224,8 @@ def _run_union_gbsa(
         **common,
     )
     if result is not output:
+        if allow_separate_result:
+            return result
         output.copy_(result)
     return output
 
@@ -215,6 +244,7 @@ def qsa_union_gbsa_attention(
     request_index: int,
     prepared: Any,
     scales: UnionScales | None = None,
+    allow_separate_result: bool = False,
 ) -> torch.Tensor:
     # Lazy import isolates the optional vendor package from model discovery and
     # from stock decode/graph capture. Missing support must fail visibly.
@@ -238,6 +268,7 @@ def qsa_union_gbsa_attention(
         max_query_length=max_query_length,
         prepared_metadata=prepared.gbsa_metadata,
         scales=scales,
+        allow_separate_result=allow_separate_result,
     )
 
 
@@ -256,6 +287,7 @@ def qsa_union_gbsa_attention_batch(
     request_indices: tuple[int, ...],
     prepared: Any,
     scales: UnionScales | None = None,
+    allow_separate_result: bool = False,
 ) -> torch.Tensor:
     """Run adjacent packed Prefill requests in one union GBSA launch."""
     from vllm_ascend.ops import gbsa as union_ops
@@ -280,4 +312,5 @@ def qsa_union_gbsa_attention_batch(
         max_query_length=max_query_length,
         prepared_metadata=prepared.gbsa_metadata,
         scales=scales,
+        allow_separate_result=allow_separate_result,
     )
